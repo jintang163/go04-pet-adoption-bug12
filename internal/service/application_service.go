@@ -25,6 +25,12 @@ func NewApplicationService(s store.Store, notify *NotifyService, clock Clock, ma
 }
 
 func (svc *ApplicationService) Apply(ctx context.Context, actor model.User, petID string, in model.ApplyInput) (model.Application, error) {
+	// 客户端可能在请求进入服务前已取消。提前检查 ctx.Err()，避免后续读校验、
+	// 落库与通知继续推进而留下本不该存在的持久化申请记录。CreateApplication
+	// 在写锁内会再检查一次，作为落库前的最后一道防线。
+	if err := ctx.Err(); err != nil {
+		return model.Application{}, err
+	}
 	if err := actor.CanApply(); err != nil {
 		return model.Application{}, err
 	}

@@ -424,3 +424,70 @@ func TestConcurrentApprovedWithdrawalsApplyOnePenalty(t *testing.T) {
 		t.Fatalf("one approved withdrawal should create one credit log: logs=%d", len(logs))
 	}
 }
+
+// TestApplyCanceledContextProducesNoApplication 验证领养申请请求在进入服务前
+// 已被取消时：Apply 必须返回 context.Canceled，且不得落库——之后重新查询
+// 不应能看到这条本不该存在的申请。
+func TestApplyCanceledContextProducesNoApplication(t *testing.T) {
+	ctx, svc, mem, hasher := setup(t)
+	sh, err := mem.CreateShelter(ctx, model.Shelter{Name: "站", Status: model.ShelterActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staff := mustStaff(t, ctx, mem, hasher, "stcancel", sh.ID)
+	need := false
+	pet, err := svc.Pet.Create(ctx, staff, model.PetInput{
+		Name: "取消测试猫", Species: model.SpeciesCat, Size: model.SizeSmall, Sex: model.SexFemale,
+		AgeMonths: 12, Story: "测试取消信号贯穿业务与存储层。",
+		AllowApartment: true, AllowChildren: true, AllowOtherPets: true,
+		MinAdopterAge: 18, NeedHomeCheck: &need, Publish: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adopter := mustAdopter(t, ctx, svc, "canceladopter", model.HousingHouse)
+
+	// 请求进入服务前 context 已被取消。
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = svc.App.Apply(canceledCtx, adopter, pet.ID, model.ApplyInput{
+		Housing: model.HousingHouse, Experience: model.ExperienceSome,
+		Phone: "13800007777", Intro: "本应被取消信号拦截，不应落库。",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled apply: want context.Canceled, got %v", err)
+	}
+
+	// 重新查询该申请人的申请列表，必须为空。
+	apps, err := svc.App.ListMine(ctx, adopter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(apps) != 0 {
+		t.Fatalf("canceled apply should not persist any application: got %d", len(apps))
+	}
+	// 存储层直接查询同一宠物+申请人也应确认无记录。
+	if _, err := mem.GetApplicationByPetApplicant(ctx, pet.ID, adopter.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("canceled apply should leave no index entry: got err=%v", err)
+	}
+}
+
+// TestStoreCreateApplicationCanceledContext 验证存储层在写锁内、落库前拦截
+// 已取消请求：即使直接调用 CreateApplication，已取消的 context 也不得写入。
+func TestStoreCreateApplicationCanceledContext(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemoryStore(time.Now, nil)
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	before := time.Now()
+	_, err := mem.CreateApplication(canceledCtx, model.Application{
+		PetID: "pet-x", ApplicantID: "user-x", Status: model.AppPending, CreatedAt: before,
+	}, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("store create canceled: want context.Canceled, got %v", err)
+	}
+	if _, err := mem.GetApplicationByPetApplicant(ctx, "pet-x", "user-x"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("canceled create should not persist: got err=%v", err)
+	}
+}

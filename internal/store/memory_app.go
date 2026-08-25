@@ -12,15 +12,23 @@ import (
 // CreateApplication 在单次写锁内原子地完成校验与插入。
 //
 // 校验顺序与返回错误与上层 Apply 保持一致：
-//  1. 同一宠物+申请人的重复活跃申请 → ErrAlreadyApplied
-//  2. 申请人活跃申请数已达上限 → ErrTooManyApplications（maxActive<=0 时不校验）
+//  1. 请求已被取消 → ctx.Err()（context.Canceled / context.DeadlineExceeded）
+//  2. 同一宠物+申请人的重复活跃申请 → ErrAlreadyApplied
+//  3. 申请人活跃申请数已达上限 → ErrTooManyApplications（maxActive<=0 时不校验）
 //
 // 将数量上限校验放在写锁内，可避免上层先读后写时两个并发请求同时通过上限
 // 检查、随后各自插入，绕过"待处理申请上限"的竞态。
+//
+// ctx.Err() 在写锁内、落库前检查：已取消请求不得继续产生持久化状态。
+// 不在进入临界区前提前检查，是因为那会与上限校验一样引入 check-then-act
+// 窗口——客户端取消后另一并发请求仍可能通过上限检查。写锁内的检查是
+// 插入前的最后一道防线，确保任何已取消请求都不会落库。
 func (s *MemoryStore) CreateApplication(ctx context.Context, a model.Application, maxActive int) (model.Application, error) {
-	_ = ctx
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return model.Application{}, err
+	}
 	key := appKey(a.PetID, a.ApplicantID)
 	if id, ok := s.appIdx[key]; ok {
 		old := s.apps[id]
